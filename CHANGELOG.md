@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `synheart_native_get_attestation` no longer returns NULL when App Attest
+  times out or fails. It returns an empty `blob` and a `reason`: `timeout`
+  when the 30 s wait expires, `transient` for App Attest errors that clear on
+  a later attempt (`unknownSystemFailure`, `serverUnavailable`, an invalid key
+  that was discarded), `unsupported` where App Attest is not available, and
+  `misconfigured` for `invalidInput`. The native runtime read NULL as a broken
+  crypto callback and failed device registration with `CRYPTO`, not
+  retryable, so one stalled App Attest call kept the device unregistered for
+  the rest of the session. It now reports `ATTESTATION_UNAVAILABLE`, which is
+  retryable for `timeout` and `transient`.
+
 ## [0.1.5] - 2026-11-27
 
 ### Added — key agreement for sync-space sharing
