@@ -24,16 +24,78 @@ private let attestationTimeoutSeconds = 30
 private final class AttestationResultBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: (Data, String)?
+    private var failure: AttestationFailureReason = .unknown
 
     func set(_ v: (Data, String)?) {
         lock.lock(); defer { lock.unlock() }
         value = v
     }
 
+    func fail(_ reason: AttestationFailureReason) {
+        lock.lock(); defer { lock.unlock() }
+        value = nil
+        failure = reason
+    }
+
     func get() -> (Data, String)? {
         lock.lock(); defer { lock.unlock() }
         return value
     }
+
+    func failureReason() -> AttestationFailureReason {
+        lock.lock(); defer { lock.unlock() }
+        return failure
+    }
+}
+
+/// Why App Attest produced no attestation, as the `reason` token the native
+/// runtime reads from `synheart_native_get_attestation`'s result.
+///
+/// Returning NULL instead loses the reason: the runtime can only read a NULL
+/// result as a broken crypto callback and reports `CRYPTO`, not retryable, so
+/// a transient App Attest stall leaves the device unregistered for the whole
+/// session. An empty blob with a reason is reported as
+/// `ATTESTATION_UNAVAILABLE`, retryable for `timeout` and `transient`.
+enum AttestationFailureReason: String {
+    /// The bounded wait expired before App Attest answered.
+    case timeout
+    /// App Attest failed now and may succeed on a later attempt.
+    case transient
+    /// This device or build can never attest (no App Attest support, the
+    /// Simulator). The runtime stops asking.
+    case unsupported
+    /// The request itself was wrong; retrying will not help.
+    case misconfigured
+    /// No reason known. The runtime treats it as not retryable.
+    case unknown
+
+    /// The reason for an error thrown by `DCAppAttestService`.
+    static func from(_ error: Error) -> AttestationFailureReason {
+        #if canImport(DeviceCheck)
+        if let dc = error as? DCError {
+            switch dc.code {
+            case .featureUnsupported:
+                return .unsupported
+            case .invalidInput:
+                return .misconfigured
+            // The key was discarded and the next attempt makes a new one;
+            // unknownSystemFailure and serverUnavailable are Apple-side and
+            // clear on their own.
+            case .invalidKey, .unknownSystemFailure, .serverUnavailable:
+                return .transient
+            @unknown default:
+                return .transient
+            }
+        }
+        #endif
+        return .transient
+    }
+}
+
+/// The `synheart_native_get_attestation` result for an attestation that could
+/// not be produced: no blob, and the reason for the runtime.
+func attestationFailureJSON(_ reason: AttestationFailureReason) -> String {
+    "{\"format\":\"apple-app-attest\",\"blob\":\"\",\"reason\":\"\(reason.rawValue)\"}"
 }
 
 /// C-ABI exports consumed by the native runtime's FFI bridge.
@@ -48,7 +110,10 @@ private final class AttestationResultBox: @unchecked Sendable {
 /// - `sign_bytes`   → base64url(raw 64-byte r||s) — the runtime FFI
 ///   bridge expects compact form, then converts to DER before sending
 ///   to the server.
-/// - `get_attestation` → JSON `{"format":"apple-app-attest","blob":"<b64>"}` or null
+/// - `get_attestation` → JSON `{"format":"apple-app-attest","blob":"<b64>"}`;
+///   when no attestation could be made, an empty `blob` and a `reason`
+///   (`timeout`, `transient`, `unsupported`, `misconfigured`, `unknown`). Null
+///   only for invalid arguments.
 /// - `key_exists`, `delete_key` → i32 (1/0 for exists, 0=ok / nonzero=err for delete)
 
 // MARK: - Secure Enclave key store (CryptoKit-backed)
@@ -406,7 +471,9 @@ public func synheart_native_get_attestation(
     let clientDataHash = Data(bytes: challengeHash, count: challengeHashLen)
 
     #if canImport(DeviceCheck) && !targetEnvironment(simulator)
-    guard DCAppAttestService.shared.isSupported else { return nil }
+    guard DCAppAttestService.shared.isSupported else {
+        return cString(attestationFailureJSON(.unsupported))
+    }
     // Rule 2 / 4: reuse a single App Attest keyId per device_id. Generate one
     // on first call and persist it in Keychain at once, so a failed
     // attestation retries with the same key instead of asking Apple for a new
@@ -433,13 +500,13 @@ public func synheart_native_get_attestation(
             // The key can no longer be used; the next attempt generates one.
             _ = deleteAppAttestKeyId(deviceId: id)
             ffiLog.error("[SynheartFFI] get_attestation: App Attest key invalid (DCError \(error.code.rawValue, privacy: .public)) — discarded, a new key is generated next time")
-            box.set(nil)
+            box.fail(.transient)
         } catch {
             // Without this the registration only sees a missing attestation
             // and the reason is lost.
             let code = (error as? DCError).map { "DCError \($0.code.rawValue)" } ?? "\(type(of: error))"
             ffiLog.error("[SynheartFFI] get_attestation: App Attest failed (\(code, privacy: .public)): \(error.localizedDescription, privacy: .public)")
-            box.set(nil)
+            box.fail(AttestationFailureReason.from(error))
         }
     }
     // Bounded wait: a stalled App Attest call must not park this thread forever
@@ -447,14 +514,16 @@ public func synheart_native_get_attestation(
     // nil; the detached Task keeps a strong reference to `box`, so a late write
     // is harmless.
     guard semaphore.wait(timeout: .now() + .seconds(attestationTimeoutSeconds)) == .success else {
-        ffiLog.error("[SynheartFFI] get_attestation: App Attest timed out after \(attestationTimeoutSeconds, privacy: .public)s — returning nil")
-        return nil
+        ffiLog.error("[SynheartFFI] get_attestation: App Attest timed out after \(attestationTimeoutSeconds, privacy: .public)s — reporting timeout")
+        return cString(attestationFailureJSON(.timeout))
     }
-    guard let (blob, _) = box.get() else { return nil }
+    guard let (blob, _) = box.get() else {
+        return cString(attestationFailureJSON(box.failureReason()))
+    }
     let json = "{\"format\":\"apple-app-attest\",\"blob\":\"\(blob.base64EncodedString())\"}"
     return cString(json)
     #else
-    return nil
+    return cString(attestationFailureJSON(.unsupported))
     #endif
 }
 
